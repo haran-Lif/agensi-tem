@@ -859,6 +859,7 @@ function taskSlaDueDate(task, rule = taskSlaRule(task)) {
   return task.slaDueDate || (rule.configured ? addWorkingDays(task.start, rule.limit) : "");
 }
 function syncTaskSlaViolations() {
+  const elapsedByPeriod = new Map();
   tasks.forEach((task) => {
     const rule = taskSlaRule(task);
     const limit = rule.limit;
@@ -874,7 +875,11 @@ function syncTaskSlaViolations() {
       ? "우리측"
       : reasonResponsibility || (completedDate && missed ? "우리측" : normalizeSlaResponsibility(task.slaResponsibility));
     const requestUrgent = Boolean(rule.configured && slaDueDate && originalDueDate && originalDueDate < slaDueDate);
-    task.slaElapsedDays = completedDate && task.start ? Math.max(workingDaysBetween(task.start, completedDate) - 1, 0) : 0;
+    if (completedDate && task.start) {
+      const periodKey = JSON.stringify([task.start, completedDate]);
+      if (!elapsedByPeriod.has(periodKey)) elapsedByPeriod.set(periodKey, Math.max(workingDaysBetween(task.start, completedDate) - 1, 0));
+      task.slaElapsedDays = elapsedByPeriod.get(periodKey);
+    } else task.slaElapsedDays = 0;
     task.slaDueDate = slaDueDate;
     task.originalDueDate = originalDueDate;
     task.slaMissed = missed;
@@ -2205,14 +2210,23 @@ function applyOperationalDb(data) {
 
   const outputsByTask = new Map();
   outputRows.forEach((row) => {
-    outputsByTask.set(row.task_id, [...(outputsByTask.get(row.task_id) || []), row]);
+    if (!outputsByTask.has(row.task_id)) outputsByTask.set(row.task_id, []);
+    outputsByTask.get(row.task_id).push(row);
   });
+  const memberById = new Map(members.map((member) => [member._id, member]));
+  // This cache belongs only to this hydration; edits cannot reuse stale rules.
+  const outputMatchCache = new Map();
+  const matchOutput = (project, name) => {
+    const key = JSON.stringify([project, name]);
+    if (!outputMatchCache.has(key)) outputMatchCache.set(key, findDeliverableMatch(project, name));
+    return outputMatchCache.get(key);
+  };
   replaceArray(tasks, taskRows.map((row) => {
     const project = projectById.get(row.project_id);
     const employee = employeeById.get(row.owner_employee_id);
-    const ownerMember = members.find((member) => member._id === row.owner_employee_id);
+    const ownerMember = memberById.get(row.owner_employee_id);
     const rawTaskOutputs = outputsByTask.get(row.task_id) || [];
-    const normalizedOutputs = normalizeDbTaskOutputs(project?.project_name || "", rawTaskOutputs);
+    const normalizedOutputs = normalizeDbTaskOutputs(project?.project_name || "", rawTaskOutputs, matchOutput);
     const taskOutputs = normalizedOutputs.rows;
     if (normalizedOutputs.repaired) {
       dbOutputRepairNeeded = true;
@@ -2463,6 +2477,11 @@ function applyOperationalDb(data) {
 }
 
 function operationalRows() {
+  const outputRuleIndex = new Map();
+  deliverables.forEach((rule) => {
+    const key = JSON.stringify([rule.project, rule.name]);
+    if (!outputRuleIndex.has(key)) outputRuleIndex.set(key, rule);
+  });
   const teamIds = new Map(teams.map((team, index) => {
     team._id ||= nextRecordId("TEAM", teams.map((item) => item._id), 3);
     return [team.name, team._id];
@@ -2594,7 +2613,7 @@ function operationalRows() {
       const name = detail.name;
       const quantity = Number(detail.count || 0);
       const existing = task._outputs?.find((row) => row.output_id === detail.outputId) || task._outputs?.[index];
-      const rule = deliverables.find((item) => item.project === task.project && item.name === name);
+      const rule = outputRuleIndex.get(JSON.stringify([task.project, name]));
       return {
         output_id: detail.outputId || existing?.output_id || `${task.id}-OUT-${String(index + 1).padStart(2, "0")}`,
         task_id: task.id,
@@ -3019,7 +3038,13 @@ function scheduleOperationalPersist() {
 }
 
 async function completeRemoteLogin() {
+  const markLogin = (stage) => {
+    globalThis.performance?.clearMarks?.(`agency-login:${stage}`);
+    globalThis.performance?.mark?.(`agency-login:${stage}`);
+  };
+  markLogin("start");
   const profile = await remoteAuth.loadCurrentProfile();
+  markLogin("profile");
   applyRemoteProfile(profile);
   showLogin("Supabase 운영 데이터를 불러오고 있습니다.");
   const [operationalData, schemaIssues] = await Promise.all([
@@ -3027,24 +3052,32 @@ async function completeRemoteLogin() {
     remoteData.validateSchema ? remoteData.validateSchema() : Promise.resolve([]),
   ]);
   dbSchemaIssues = schemaIssues;
+  markLogin("download");
   applyOperationalDb(operationalData);
+  markLogin("hydrate");
   applyRemoteProfile(profile);
+  const repairedTables = [];
   const repairedOperationalData = profile.role === "admin" && (dbRelationshipRepairNeeded || dbOutputRepairNeeded);
   if (repairedOperationalData) {
     const repairRows = operationalRows();
-    if (dbRelationshipRepairNeeded) await remoteData.upsert("projects", repairRows.projects);
+    if (dbRelationshipRepairNeeded) {
+      await remoteData.upsert("projects", repairRows.projects);
+      repairedTables.push("projects");
+    }
     if (dbOutputRepairNeeded) {
       await remoteData.upsert("output_history", repairRows.output_history);
       await remoteData.removeIds("output_history", [...new Set(dbObsoleteOutputIds.filter(Boolean))]);
+      repairedTables.push("output_history");
     }
     dbRelationshipRepairNeeded = false;
     dbOutputRepairNeeded = false;
     dbObsoleteOutputIds = [];
   }
   const latestOperationalData = repairedOperationalData
-    ? await remoteData.loadTables(Object.keys(remoteData.tableKeys))
+    ? { ...operationalData, ...await remoteData.loadTables(repairedTables) }
     : operationalData;
   initializeOperationalSignatures(latestOperationalData);
+  markLogin("snapshots");
   if (dbSchemaIssues.length) {
     const summary = dbSchemaIssues.map((issue) => `${issue.table}: ${issue.message}`).join(" / ");
     dbLastError = summary;
@@ -3058,6 +3091,11 @@ async function completeRemoteLogin() {
   state.view = profile.role === "portal" ? "portal" : profile.role === "worker" ? "myWork" : "dashboard";
   syncActiveViewDom();
   renderAll();
+  markLogin("render");
+  for (const [from, to] of [["start", "profile"], ["profile", "download"], ["download", "hydrate"], ["hydrate", "snapshots"], ["snapshots", "render"]]) {
+    globalThis.performance?.clearMeasures?.(`agency-login:${to}`);
+    globalThis.performance?.measure?.(`agency-login:${to}`, `agency-login:${from}`, `agency-login:${to}`);
+  }
 }
 
 async function initializeAuthentication() {
@@ -4080,6 +4118,9 @@ function deliverableSimilarity(left, right) {
 }
 
 function findDeliverableMatch(projectName, uploadedName) {
+  const uploadedKey = normalizeDeliverableKey(uploadedName);
+  const exact = deliverables.find((item) => item.project === projectName && normalizeDeliverableKey(item.name) === uploadedKey);
+  if (exact) return { deliverable: exact, priority: 3, matchType: "완전 일치", score: 1 };
   const scoreCandidates = (candidates) => candidates
     .map((deliverable) => {
       const exact = normalizeDeliverableKey(uploadedName) === normalizeDeliverableKey(deliverable.name);
@@ -4226,14 +4267,14 @@ function applyEditTaskDeliverableBulkInput() {
   if (input) input.value = "";
 }
 
-function normalizeDbTaskOutputs(projectName, rows) {
+function normalizeDbTaskOutputs(projectName, rows, matchOutput = findDeliverableMatch) {
   const groups = new Map();
   const obsoleteIds = [];
   let repaired = false;
   [...rows].sort((a, b) => String(a.output_id || "").localeCompare(String(b.output_id || ""))).forEach((row) => {
     const rawName = String(row.deliverable_name || "").trim();
     const cleanedName = rawName.replace(/(?:\(\s*\d+(?:[.,]\d+)?\s*\))+$/g, "").trim() || rawName;
-    const matched = findDeliverableMatch(projectName, cleanedName)?.deliverable;
+    const matched = matchOutput(projectName, cleanedName)?.deliverable;
     const canonicalName = matched?.name || cleanedName;
     const ownerKey = row.owner_employee_id || "";
     const key = `${normalizeDeliverableKey(canonicalName) || canonicalName}::${ownerKey}::${outputImportScope(readOutputScope(row.note))}`;
@@ -7614,6 +7655,16 @@ function buildAutomaticNotifications(account = currentAccount()) {
   const today = localDateString();
   const rules = state.notificationRules;
   const scopedTasks = notificationScopeTasks(account);
+  const memberIndex = new Map();
+  members.forEach((member) => { if (!memberIndex.has(member.name)) memberIndex.set(member.name, member); });
+  const taskIndexes = new Map();
+  tasks.forEach((task, index) => { if (!taskIndexes.has(task)) taskIndexes.set(task, index); });
+  const templateKeys = new Set(deliverables.map((rule) => JSON.stringify([rule.project, rule.name])));
+  const userId = account?._userId || account?.id || "";
+  const savedStates = new Map();
+  notificationStates.forEach((entry) => {
+    if (entry.userId === userId && !savedStates.has(entry.key)) savedStates.set(entry.key, entry);
+  });
   const notifications = [];
   scopedTasks.forEach((task) => {
     const dueDate = task.dueDate || task.end || task.start || "";
@@ -7633,7 +7684,7 @@ function buildAutomaticNotifications(account = currentAccount()) {
       severity = "경고";
       title = "완료 일정 임박";
     }
-    const ownerMember = members.find((member) => member.name === task.owner);
+    const ownerMember = memberIndex.get(task.owner);
     if (rules.ownerEnabled && (!task.owner || task.owner === "미지정" || !memberWasEmployedOn(ownerMember, assignmentDate))) {
       issues.push(ownerMember?.leftDate && assignmentDate > ownerMember.leftDate
         ? `담당자의 퇴사일(${ownerMember.leftDate}) 이후 접수된 업무입니다.`
@@ -7655,7 +7706,7 @@ function buildAutomaticNotifications(account = currentAccount()) {
       if (severity !== "위험") severity = "경고";
       if (title === "업무 확인 필요") title = "결과물 누락";
     }
-    const unmatched = outputs.filter((output) => !deliverables.some((rule) => rule.project === task.project && rule.name === output.name));
+    const unmatched = outputs.filter((output) => !templateKeys.has(JSON.stringify([task.project, output.name])));
     if (rules.templateEnabled && unmatched.length) {
       issues.push(`업무 템플릿과 연결되지 않은 결과물 ${unmatched.length}종이 있습니다.`);
       if (severity !== "위험") severity = "경고";
@@ -7663,10 +7714,10 @@ function buildAutomaticNotifications(account = currentAccount()) {
     }
     if (!issues.length) return;
     const key = `task:${task.id}:attention`;
-    const saved = notificationStateFor(key, account);
+    const saved = savedStates.get(key);
     notifications.push({
       key, severity, title, message: issues.join(" "), project: task.project, taskId: task.id,
-      owner: task.owner || "미지정", date: dueDate || task.start || "-", taskIndex: tasks.indexOf(task),
+      owner: task.owner || "미지정", date: dueDate || task.start || "-", taskIndex: taskIndexes.get(task) ?? -1,
       readAt: saved?.readAt || "", resolvedAt: saved?.resolvedAt || "",
     });
   });
@@ -7676,7 +7727,7 @@ function buildAutomaticNotifications(account = currentAccount()) {
       const remaining = dateDiffDays(today, project.endDate);
       if (remaining < 0 || remaining > rules.contractDays) return;
       const key = `project:${project._id || project.project}:contract-end`;
-      const saved = notificationStateFor(key, account);
+      const saved = savedStates.get(key);
       notifications.push({
         key, severity: remaining <= 7 ? "위험" : "안내", title: "계약 종료 예정",
         message: remaining === 0 ? "계약 종료일이 오늘입니다." : `계약 종료일까지 ${remaining}일 남았습니다.`,
@@ -7879,7 +7930,7 @@ function renderAll() {
       : `${currentPeriodLabel()} · Supabase DB · 접근 가능 업무 ${scopedTotal}건`;
   }
   renderFilters();
-  renderNotificationBadges();
+  if (state.view !== "notifications") renderNotificationBadges();
   if (state.view === "notifications") renderNotifications();
   else if (state.view === "notificationSetting") renderNotificationRuleSettings();
   else if (state.view === "dashboard") renderDashboard(items);

@@ -81,5 +81,19 @@ function client(request) {
   assert.equal(typeof releaseData,'function');assert.equal(typeof releaseCheck,'function');
   releaseData({});await new Promise(r=>setImmediate(r));assert.equal(applied,false);
   releaseCheck([]);await login;assert.equal(applied,true);
+  // Repairs re-read only the changed tables; untouched baseline rows are retained.
+  const base={projects:[{id:'p'}],output_history:[{id:'old'}],positions:[{id:'pos'}],task_history:[{id:'t'}]};
+  let readTables,baseline;
+  loginCtx.remoteAuth.loadCurrentProfile=async()=>({role:'admin'});
+  loginCtx.remoteData={loadAll:async()=>base,validateSchema:async()=>[],
+    upsert:async()=>{},removeIds:async()=>{},
+    loadTables:async names=>{readTables=Array.from(names);return {output_history:[{id:'repaired'}]};}};
+  loginCtx.applyOperationalDb=()=>{loginCtx.dbOutputRepairNeeded=true;};
+  loginCtx.operationalRows=()=>({output_history:[]});loginCtx.dbObsoleteOutputIds=[];
+  loginCtx.initializeOperationalSignatures=rows=>{baseline=rows;};
+  await loginCtx.completeRemoteLogin();
+  assert.deepEqual(readTables,['output_history']);
+  assert.equal(baseline.task_history,base.task_history);assert.equal(baseline.positions,base.positions);
+  assert.equal(baseline.output_history[0].id,'repaired');
   console.log('PASS: bounded concurrent reads, full pagination, optional/required failures, all schema checks, login gate, render scope and hidden view.');
 })().catch(e=>{console.error(e);process.exitCode=1;});
