@@ -30,10 +30,10 @@
     notification_states: ["state_id", "notification_key", "user_id", "read_at", "resolved_at", "updated_at"],
   };
 
-  async function selectAll(table) {
+  async function selectAll(table, query = "select=*") {
     const rows = [];
     for (let offset = 0; ; offset += 1000) {
-      const page = await auth.authenticatedRequest(`/rest/v1/${table}?select=*&limit=1000&offset=${offset}`);
+      const page = await auth.authenticatedRequest(`/rest/v1/${table}?${query}&limit=1000&offset=${offset}`);
       rows.push(...page);
       if (page.length < 1000) return rows;
     }
@@ -53,8 +53,8 @@
   }
 
   async function loadAll() {
-    const optionalTables = ["employee_review_entries", "work_resources", "app_settings", "notification_states", "upload_batches", "upload_batch_items"];
-    const names = [...Object.keys(tableKeys).filter((name) => !optionalTables.includes(name)), "app_profiles", "app_user_projects", ...optionalTables];
+    const optionalTables = ["employee_review_entries", "work_resources", "app_settings", "notification_states", "upload_batches"];
+    const names = [...Object.keys(tableKeys).filter((name) => name !== "upload_batch_items" && !optionalTables.includes(name)), "app_profiles", "app_user_projects", ...optionalTables];
     let employeeReviewReady = false;
     const results = await mapConcurrent(names, 6, async (name) => {
       try {
@@ -68,6 +68,20 @@
       }
     });
     return { ...Object.fromEntries(results), employee_review_ready: employeeReviewReady };
+  }
+
+  async function loadUploadBatchItems(batchId) {
+    if (typeof batchId !== "string" || !batchId.trim()) throw new Error("업로드 이력 ID가 필요합니다.");
+    // after_task is a large audit snapshot and is not used by rollback.
+    const fields = "item_id,batch_id,task_id,row_number,sub_number,action,reason,before_task";
+    return selectAll("upload_batch_items", `select=${fields}&batch_id=eq.${encodeURIComponent(batchId)}&order=item_id.asc`);
+  }
+
+  async function checkUploadHistorySchema() {
+    await Promise.all([
+      auth.authenticatedRequest("/rest/v1/upload_batches?select=batch_id,status&limit=0"),
+      auth.authenticatedRequest("/rest/v1/upload_batch_items?select=item_id,batch_id,task_id,action,before_task,after_task&limit=0"),
+    ]);
   }
 
   async function loadTables(names) {
@@ -244,5 +258,5 @@
     });
   }
 
-  root.SupabaseData = { loadAll, loadTables, validateSchema, upsert, removeIds, updateProfile, createProfile, upsertAuthAccount, deleteProfile, saveSetting, uploadWorkResourceImages, signedWorkResourceImageUrl, removeWorkResourceImages, tableKeys, requiredColumns };
+  root.SupabaseData = { loadAll, loadTables, loadUploadBatchItems, checkUploadHistorySchema, validateSchema, upsert, removeIds, updateProfile, createProfile, upsertAuthAccount, deleteProfile, saveSetting, uploadWorkResourceImages, signedWorkResourceImageUrl, removeWorkResourceImages, tableKeys, requiredColumns };
 })(globalThis);

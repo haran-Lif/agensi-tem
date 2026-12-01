@@ -2452,17 +2452,7 @@ function applyOperationalDb(data) {
     rolledBackAt: row.rolled_back_at || "",
     rolledBackBy: row.rolled_back_by || "",
   })));
-  replaceArray(uploadBatchItems, uploadBatchItemRows.map((row) => ({
-    itemId: row.item_id,
-    batchId: row.batch_id,
-    taskId: row.task_id || "",
-    rowNumber: Number(row.row_number || 0),
-    subNumber: row.sub_number || "",
-    action: row.action || "",
-    reason: row.reason || "",
-    beforeTask: row.before_task || null,
-    afterTask: row.after_task || null,
-  })));
+  replaceArray(uploadBatchItems, uploadBatchItemRows.map(uploadBatchItemFromDb));
   applyBranding();
 
   state.year = "전체";
@@ -4768,6 +4758,20 @@ function uploadBatchDbRow(batch) {
   };
 }
 
+function uploadBatchItemFromDb(row) {
+  return {
+    itemId: row.item_id,
+    batchId: row.batch_id,
+    taskId: row.task_id || "",
+    rowNumber: Number(row.row_number || 0),
+    subNumber: row.sub_number || "",
+    action: row.action || "",
+    reason: row.reason || "",
+    beforeTask: row.before_task || null,
+    afterTask: row.after_task || null,
+  };
+}
+
 function uploadBatchItemDbRow(item) {
   return {
     item_id: item.itemId,
@@ -4785,7 +4789,7 @@ function uploadBatchItemDbRow(item) {
 async function applyPendingExcelImport() {
   const pending = state.pendingExcelImport;
   if (!pending) return;
-  if (remoteData?.loadTables) await remoteData.loadTables(["upload_batches", "upload_batch_items"]);
+  if (remoteData?.checkUploadHistorySchema) await remoteData.checkUploadHistorySchema();
   if (excelImportTaskSignature() !== pending.baseSignature) {
     throw new Error("분석 이후 업무 데이터가 변경되었습니다. 파일을 다시 분석하세요.");
   }
@@ -4842,7 +4846,17 @@ async function rollbackUploadBatch(batchId) {
   const latest = uploadBatches.filter((batch) => batch.status === "반영완료")
     .sort((a, b) => String(b.uploadedAt).localeCompare(String(a.uploadedAt)))[0];
   if (!latest || latest.batchId !== batchId) throw new Error("가장 최근 정상 업로드만 되돌릴 수 있습니다.");
-  const items = uploadBatchItems.filter((item) => item.batchId === batchId && ["신규 추가", "기존 갱신"].includes(item.action));
+  // Load before mutating tasks. A failed request must never become a successful empty rollback.
+  const batchItems = remoteData
+    ? (await remoteData.loadUploadBatchItems(batchId)).map(uploadBatchItemFromDb)
+    : uploadBatchItems;
+  const items = batchItems.filter((item) => item.batchId === batchId && ["신규 추가", "기존 갱신"].includes(item.action));
+  if (!items.length && Number(latest.addedRows || 0) + Number(latest.updatedRows || 0) > 0) {
+    throw new Error("되돌리기 상세 이력이 없습니다. 업무는 변경하지 않았습니다.");
+  }
+  if (items.some((item) => item.action === "기존 갱신" && (!item.beforeTask || item.beforeTask.id !== item.taskId))) {
+    throw new Error("복원할 업무 이력이 올바르지 않습니다. 업무는 변경하지 않았습니다.");
+  }
   const conflicts = items.filter((item) => {
     const current = tasks.find((task) => task.id === item.taskId);
     return !current || current.importBatchId !== batchId;
