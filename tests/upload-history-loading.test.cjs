@@ -5,7 +5,7 @@ function fn(name){const i=app.search(new RegExp('(?:async )?function '+name+'\\(
 (async()=>{
  const calls=[];await client(async u=>{calls.push(u);return [];}).loadAll();
  assert.ok(!calls.some(u=>u.includes('/upload_batch_items?')));assert.ok(calls.some(u=>u.includes('/upload_batches?')));
- const pages=[];const rows=await client(async url=>{const u=new URL(url,'https://test.invalid');pages.push(u);const offset=+u.searchParams.get('offset');return Array.from({length:Math.min(1000,2001-offset)},(_,i)=>({item_id:offset+i}));}).loadUploadBatchItems('batch & id');
+ const pages=[];const rows=await client(async url=>{const u=new URL(url,'https://test.invalid');pages.push(u);const offset=+u.searchParams.get('offset');return Array.from({length:Math.max(0,Math.min(1000,2001-offset))},(_,i)=>({item_id:offset+i}));}).loadUploadBatchItems('batch & id');
  assert.equal(rows.length,2001);assert.equal(rows.at(-1).item_id,2000);
  for(const u of pages){assert.equal(u.searchParams.get('batch_id'),'eq.batch & id');assert.equal(u.searchParams.get('order'),'item_id.asc');assert.ok(!u.searchParams.get('select').includes('after_task'));}
  await assert.rejects(client(async()=>[]).loadUploadBatchItems(''),/ID/);

@@ -33,7 +33,7 @@ function client(request) {
   assert.equal(loaded.work_resources.length,0);
   assert.equal(loaded.projects[0].table,'projects');
   assert.ok(peak > 1 && peak <= 6, `data concurrency ${peak}`);
-  assert.equal(calls.filter(x=>x.includes('/task_history?')).length,3);
+  assert.equal(calls.filter(x=>x.includes('/task_history?')).length,4);
   const ready = await client(async()=>[]).loadAll();
   assert.equal(ready.employee_review_ready,true);
   await assert.rejects(client(async url=>{

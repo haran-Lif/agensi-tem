@@ -30,12 +30,37 @@
     notification_states: ["state_id", "notification_key", "user_id", "read_at", "resolved_at", "updated_at"],
   };
 
+  // Share the budget across all paginated reads, including concurrent tables.
+  let activePageReads = 0;
+  const waitingPageReads = [];
+  async function readPage(url) {
+    if (activePageReads >= 6) await new Promise((resolve) => waitingPageReads.push(resolve));
+    else activePageReads += 1;
+    try {
+      return await auth.authenticatedRequest(url);
+    } finally {
+      const next = waitingPageReads.shift();
+      if (next) next();
+      else activePageReads -= 1;
+    }
+  }
+
   async function selectAll(table, query = "select=*") {
-    const rows = [];
-    for (let offset = 0; ; offset += 1000) {
-      const page = await auth.authenticatedRequest(`/rest/v1/${table}?${query}&limit=1000&offset=${offset}`);
-      rows.push(...page);
-      if (page.length < 1000) return rows;
+    // Offset pages need a stable order. Explicit caller ordering takes precedence.
+    const isLargeHistory = ["task_history", "output_history", "upload_batch_items"].includes(table);
+    const orderedQuery = isLargeHistory && !/(?:^|&)order=/.test(query)
+      ? `${query}&order=${tableKeys[table]}.asc` : query;
+    const pageAt = (offset) => readPage(`/rest/v1/${table}?${orderedQuery}&limit=1000&offset=${offset}`);
+    const rows = await pageAt(0);
+    if (rows.length < 1000) return rows;
+    // Only the large histories benefit from lookahead; small tables retain one request.
+    const width = isLargeHistory ? 3 : 1;
+    for (let offset = 1000; ; offset += 1000 * width) {
+      const pages = await Promise.all(Array.from({ length: width }, (_, index) => pageAt(offset + index * 1000)));
+      for (const page of pages) {
+        rows.push(...page);
+        if (page.length < 1000) return rows;
+      }
     }
   }
 

@@ -1,6 +1,6 @@
 # 프로젝트 운영 관제 시스템
 
-최종 기능 기준 **v146**. 정적 HTML/JavaScript 프런트엔드와 Supabase Auth/PostgreSQL/Storage 기반입니다.
+최종 기능 기준 **v147**. 정적 HTML/JavaScript 프런트엔드와 Supabase Auth/PostgreSQL/Storage 기반입니다.
 
 ## 다른 프로젝트에서 사용
 
@@ -30,3 +30,5 @@
 성능 검토: [v145 성능 검토 및 검증 범위](PERFORMANCE_REVIEW_v145.md).
 
 운영 DB 조회량 개선: [v146 운영 DB 검토](DATABASE_REVIEW_v146.md). 업로드 상세 이력은 되돌릴 때만 조회합니다.
+
+대량 이력 다운로드 개선: [v147 페이지 조회 검토](PERFORMANCE_REVIEW_v147.md). 데이터 페이지 요청 최대 6개 내에서 후속 페이지를 병렬 조회합니다.
