@@ -5172,17 +5172,21 @@ function renderKpi(items) {
 }
 
 function renderAdminSettings() {
-  const filteredMemberRows = filteredMembers();
-  const templateProjectNames = activeProjectConfigs().map((project) => project.project);
-  if (state.deliverableProject && !templateProjectNames.includes(state.deliverableProject)) {
-    state.deliverableProject = "";
-    state.conversionTarget = "";
-  }
-  const hasDeliverableProject = Boolean(state.deliverableProject);
-  $("#deliverableProjectContents")?.classList.toggle("hidden", !hasDeliverableProject);
-  $("#deliverableSlaPanel")?.classList.toggle("hidden", !hasDeliverableProject);
-  if ($("#deliverableSelectedProjectTitle")) $("#deliverableSelectedProjectTitle").textContent = state.deliverableProject || "선택 프로젝트";
+  // Hidden admin views are refreshed when opened, not on every menu change.
+  const viewRoot = document.getElementById(`${state.view}View`);
+  if (!viewRoot) return;
+  const $ = (selector) => viewRoot.querySelector(selector);
+  const templateProjectNames = state.view === "deliverableSetting"
+    ? activeProjectConfigs().map((project) => project.project) : [];
   if (state.view === "deliverableSetting") {
+    if (state.deliverableProject && !templateProjectNames.includes(state.deliverableProject)) {
+      state.deliverableProject = "";
+      state.conversionTarget = "";
+    }
+    const hasDeliverableProject = Boolean(state.deliverableProject);
+    $("#deliverableProjectContents")?.classList.toggle("hidden", !hasDeliverableProject);
+    $("#deliverableSlaPanel")?.classList.toggle("hidden", !hasDeliverableProject);
+    if ($("#deliverableSelectedProjectTitle")) $("#deliverableSelectedProjectTitle").textContent = state.deliverableProject || "선택 프로젝트";
     state.slaRuleProject = state.deliverableProject;
     if (!deliverables.some((item) => item.project === state.slaRuleProject && item.name === state.slaRuleDeliverable)) {
       state.slaRuleDeliverable = deliverables.find((item) => item.project === state.slaRuleProject)?.name || "";
@@ -5393,8 +5397,8 @@ function renderAdminSettings() {
     }
     renderDeliverableConversion();
   }
-  renderEmployeeReview();
-  EmployeeReviewManagement.render();
+  if (state.view === "employeeReview") renderEmployeeReview();
+  if (state.view === "employeeReviewManagement") EmployeeReviewManagement.render();
 }
 
 function renderDeliverableConversion() {
@@ -7976,16 +7980,14 @@ function renderAll() {
 }
 
 function setMode(mode) {
-  const account = currentAccount();
-  if (!firstAllowedView(mode, account)) return;
+  const first = firstAllowedView(mode, currentAccount());
+  if (!first) return;
   state.mode = mode;
   $$(".nav-mode").forEach((nav) => nav.classList.toggle("active", nav.dataset.menuMode === mode));
   $(".operator-filter").classList.toggle("hidden", mode === "admin");
-  const first = firstAllowedView(mode, account);
-  if (first) first.click();
   $("#modeToggle").textContent = mode === "operator" ? "관리자 메뉴" : "운영자 메뉴";
-  updateAdminFilterVisibility();
-  renderAll();
+  // The navigation handler updates filters and renders once.
+  first.click();
 }
 
 function activateTab(tabId) {
