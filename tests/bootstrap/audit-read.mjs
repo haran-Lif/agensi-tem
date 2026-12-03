@@ -1,0 +1,36 @@
+import {PGlite} from '@electric-sql/pglite';
+import {pgcrypto} from '@electric-sql/pglite/contrib/pgcrypto';
+import fs from 'node:fs/promises';
+import assert from 'node:assert/strict';
+const read=p=>fs.readFile(new URL(p,import.meta.url),'utf8');
+const db=new PGlite({extensions:{pgcrypto}});
+try {
+ await db.exec(await read('platform.sql'));
+ await db.exec(await read('../../supabase/bootstrap/001_schema.sql'));
+ await db.exec(await read('../../supabase/migrations/028_change_audit.sql'));
+ await db.exec(await read('../../supabase/migrations/028_change_audit.sql'));
+ await db.exec(await read('../../supabase/migrations/029_task_read_page.sql'));
+ const n=async()=>Number((await db.query('select count(*) n from agency_audit.row_changes')).rows[0].n);
+ await db.exec("insert into projects(project_id,client_name,project_name,direction,status,start_date) values('p','c','P','운영','진행','2026-01-01');");
+ await db.exec("insert into teams(team_id,team_name) values('t','T');insert into positions(position_id,position_name) values('pos','P');insert into employees(employee_id,employee_name,team_id,position_id,grade,employment_status) values('e','E','t','pos','초급','재직');");
+ await db.exec("insert into task_history(task_id,project_id,request_date,task_title,task_type,request_channel,difficulty,owner_employee_id,status,due_date,completed_date) values ('a','p','2026-07-01','before','x','x','x','e','완료','2026-08-01','2026-08-01'),('b','p','2026-07-01','B','x','x','x','e','완료','2026-08-01','2026-08-31'),('c','p','2026-07-01','C','x','x','x','e','완료','2026-08-01','2026-09-01');");
+ let count=await n();await db.exec("update task_history set task_title=task_title where task_id='a'");assert.equal(await n(),count);
+ await db.exec("update task_history set task_title='after' where task_id='a'");assert.equal(await n(),count+1);
+ const row=(await db.query("select * from agency_audit.row_changes where table_name='task_history' and operation='UPDATE'")).rows[0];assert.equal(row.before_row.task_title,'before');assert.equal(row.after_row.task_title,'after');
+ count=await n();await db.exec("begin;delete from task_history where task_id='c';rollback;");assert.equal(await n(),count);
+ await db.exec("delete from task_history where task_id='c'");assert.equal(await n(),count+1);
+ for(const sql of ['delete from agency_audit.row_changes','truncate agency_audit.row_changes',"update agency_audit.row_changes set row_id='bad'"])await assert.rejects(db.exec(sql),/append-only/);
+ await db.exec("insert into output_history(output_id,task_id,project_id,deliverable_name,quantity,standard_hours_per_unit) values('o','a','p','banner',2,0.35)");
+ let rows=(await db.query("select * from app_task_read_page('p','2026-08-01','2026-09-01',null,1)")).rows;assert.equal(rows.length,1);assert.equal(rows[0].task.task_id,'a');assert.equal(rows[0].outputs[0].quantity,2);
+ rows=(await db.query("select * from app_task_read_page('p','2026-08-01','2026-09-01','a',1)")).rows;assert.equal(rows[0].task.task_id,'b');assert.deepEqual(rows[0].outputs,[]);
+ await assert.rejects(db.query("select * from app_task_read_page('p','2026-08-01','2026-09-01',null,501)"),/required/);
+ await db.exec('set role anon');await assert.rejects(db.query('select * from agency_audit.row_changes'),/permission denied/);await assert.rejects(db.query("select * from app_task_read_page('p','2026-08-01','2026-09-01')"),/permission denied/);
+ await db.exec("reset role;set role authenticated;select set_config('request.jwt.claim.sub','10000000-0000-0000-0000-000000000099',false)");
+ await assert.rejects(db.query('select * from agency_audit.row_changes'),/permission denied/);
+ assert.equal((await db.query("select * from app_task_read_page('p','2026-08-01','2026-09-01')")).rows.length,0);
+ await db.exec("reset role;insert into auth.users(id,email) values('10000000-0000-0000-0000-000000000001','admin@test.invalid');insert into app_profiles(user_id,login_id,display_name,role,status) values('10000000-0000-0000-0000-000000000001','admin','Admin','admin','사용');set role authenticated;select set_config('request.jwt.claim.sub','10000000-0000-0000-0000-000000000001',false)");
+ assert.equal((await db.query("select * from app_task_read_page('p','2026-08-01','2026-09-01')")).rows.length,2);
+ await db.exec("update task_history set task_title='admin change' where task_id='a';reset role;");
+ const actor=(await db.query("select actor_user_id from agency_audit.row_changes where table_name='task_history' order by event_id desc limit 1")).rows[0];assert.equal(actor.actor_user_id,'10000000-0000-0000-0000-000000000001');
+ console.log('PASS: audit migration repeat, before/after, no-op skip, delete evidence, transaction rollback, append-only, anon/auth denial, read pagination and RLS');
+} catch(error) { console.error(error.message); process.exitCode=1; } finally {await db.close();}
