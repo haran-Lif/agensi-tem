@@ -860,10 +860,19 @@ function taskSlaDueDate(task, rule = taskSlaRule(task)) {
 }
 function syncTaskSlaViolations() {
   const elapsedByPeriod = new Map();
+  const rulesByOutputs = new Map();
+  const dueByStartAndLimit = new Map();
   tasks.forEach((task) => {
-    const rule = taskSlaRule(task);
-    const limit = rule.limit;
-    const slaDueDate = taskSlaDueDate(task, rule);
+    // Only reuse within this pass: rule edits and calendar edits remain immediate.
+    const ruleKey = task.slaRuleStored === true ? null : JSON.stringify([task.project, task.type, task.outputs || []]);
+    if (ruleKey !== null && !rulesByOutputs.has(ruleKey)) rulesByOutputs.set(ruleKey, taskSlaRule(task));
+    const rule = ruleKey === null ? taskSlaRule(task) : rulesByOutputs.get(ruleKey);
+    let slaDueDate = task.slaDueDate;
+    if (!slaDueDate) {
+      const dueKey = JSON.stringify([task.start, rule.configured, rule.limit]);
+      if (!dueByStartAndLimit.has(dueKey)) dueByStartAndLimit.set(dueKey, taskSlaDueDate(task, rule));
+      slaDueDate = dueByStartAndLimit.get(dueKey);
+    }
     const completedDate = task.completedDate || "";
     const originalDueDate = taskOriginalDueDate(task);
     const latestReason = task.scheduleChanges?.at(-1)?.reason || task.scheduleChangeReason || "";
