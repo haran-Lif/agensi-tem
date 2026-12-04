@@ -1,6 +1,6 @@
 # 프로젝트 운영 관제 시스템
 
-최종 기능 기준 **v149**. 정적 HTML/JavaScript 프런트엔드와 Supabase Auth/PostgreSQL/Storage 기반입니다.
+최종 기능 기준 **v150**. 정적 HTML/JavaScript 프런트엔드와 Supabase Auth/PostgreSQL/Storage 기반입니다.
 
 ## 다른 프로젝트에서 사용
 
@@ -38,3 +38,5 @@
 공통 SLA 계산 개선: [v149 변경·검증 범위](RELEASE_NOTES_v149.md). 동일 기준과 날짜 계산을 호출 내에서 재사용합니다.
 
 DB 구조 개선: [변경 이력 보존과 기간별 조회 기반](supabase/migrations/README.md). 028은 운영 적용·구조 검증 완료, 029는 로컬 검증만 완료했으며 웹 조회 전환은 진행 전입니다.
+
+업무 저장 최적화: [v150 변경·검증 범위](RELEASE_NOTES_v150.md). 030 함수 운영 적용 완료. v150 웹 배포 후 일반 업무·산출물을 변경분 단위로 한 번에 저장합니다.

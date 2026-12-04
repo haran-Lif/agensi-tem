@@ -2922,13 +2922,6 @@ async function performOperationalPersist() {
     }
     const validationIssues = validateOperationalRows(rows, new Set(changedMap.keys()));
     if (validationIssues.length) throw new Error(`저장 데이터 연결 오류: ${validationIssues.slice(0, 3).join(" / ")}${validationIssues.length > 3 ? ` 외 ${validationIssues.length - 3}건` : ""}`);
-    const conflicts = await detectRemoteOperationalConflicts(changed);
-    if (conflicts.length) {
-      const error = new Error("다른 사용자가 동일한 데이터를 먼저 변경했습니다.");
-      error.code = "REMOTE_DATA_CHANGED";
-      error.conflicts = conflicts;
-      throw error;
-    }
     const removedIdsByTable = new Map();
     const changedRowsByTable = new Map();
     for (const [table, values] of changed) {
@@ -2938,37 +2931,73 @@ async function performOperationalPersist() {
       const previousRows = dbRowSnapshots[table] || new Map();
       changedRowsByTable.set(table, values.filter((row) => previousRows.get(row[key]) !== JSON.stringify(row)));
     }
-    const runStep = async (table, action, operation) => {
-      try {
-        await operation();
-      } catch (error) {
-        throw new Error(`${table} ${action} 실패: ${authMessage(error)}`);
-      }
-    };
-    const saveTable = async (table) => {
-      if (!changedMap.has(table)) return;
-      await runStep(table, "저장", () => remoteData.upsert(table, changedRowsByTable.get(table)));
-    };
-
-    // 외래키의 기준이 되는 테이블을 먼저 저장해 팀 이동과 신규 기준정보 연결을 안정화합니다.
-    for (const table of ["teams", "positions", "projects", "employees"]) await saveTable(table);
-
-    // output_rules는 자기참조 FK가 있으므로 남은 행의 환산 기준을 먼저 갱신한 뒤 삭제합니다.
-    if (changedMap.has("output_rules")) {
-      await runStep("output_rules", "저장", () => remoteData.upsert("output_rules", changedRowsByTable.get("output_rules")));
-      await runStep("output_rules", "삭제", () => remoteData.removeIds("output_rules", removedIdsByTable.get("output_rules")));
-    }
-
-    const deleteOrder = ["worker_task_status", "work_resources", "output_history", "task_history", "project_members", "project_changes", "employees", "positions", "teams", "projects"];
-    for (const table of deleteOrder) {
-      const values = changedMap.get(table);
-      if (!values) continue;
-      await runStep(table, "삭제", () => remoteData.removeIds(table, removedIdsByTable.get(table)));
-    }
-    for (const table of ["project_members", "task_history", "output_history", "project_changes", "worker_task_status", "work_resources"]) await saveTable(table);
     const savedNames = changed.map(([table]) => table);
-    const latestRows = await remoteData.loadTables(savedNames);
-    updateRemoteSnapshots(latestRows, savedNames);
+    let atomicResult = null;
+    if (remoteData.saveTaskChanges && savedNames.every((name) => ["task_history", "output_history"].includes(name))) {
+      const changes = savedNames.flatMap((table) => {
+        const key = remoteData.tableKeys[table];
+        const baseline = dbRemoteSnapshots[table] || new Map();
+        const expected = (id) => baseline.has(id) ? JSON.parse(baseline.get(id)) : null;
+        return [
+          ...changedRowsByTable.get(table).map((row) => ({ table, id: row[key], expected: expected(row[key]), row })),
+          ...removedIdsByTable.get(table).map((id) => ({ table, id, expected: expected(id), row: null })),
+        ];
+      });
+      if (changes.length && changes.length <= 1000) {
+        atomicResult = await remoteData.saveTaskChanges(changes);
+        if (atomicResult !== null) {
+          if (!Array.isArray(atomicResult) || atomicResult.length !== changes.length || changes.some((change) =>
+            !atomicResult.some((item) => item.table === change.table && item.id === change.id &&
+              (change.row === null ? item.row === null : item.row?.[remoteData.tableKeys[item.table]] === item.id)))) {
+            throw new Error("저장 응답 확인 실패: 새로고침 후 DB 반영 상태를 확인하세요.");
+          }
+          atomicResult.forEach((item) => {
+            dbRemoteSnapshots[item.table] ||= new Map();
+            if (item.row === null) dbRemoteSnapshots[item.table].delete(item.id);
+            else dbRemoteSnapshots[item.table].set(item.id, stableDbJson(item.row));
+          });
+        }
+      }
+    }
+    if (atomicResult === null) {
+      const conflicts = await detectRemoteOperationalConflicts(changed);
+      if (conflicts.length) {
+        const error = new Error("다른 사용자가 동일한 데이터를 먼저 변경했습니다.");
+        error.code = "REMOTE_DATA_CHANGED";
+        error.conflicts = conflicts;
+        throw error;
+      }
+      const runStep = async (table, action, operation) => {
+        try {
+          await operation();
+        } catch (error) {
+          throw new Error(`${table} ${action} 실패: ${authMessage(error)}`);
+        }
+      };
+      const saveTable = async (table) => {
+        if (!changedMap.has(table)) return;
+        await runStep(table, "저장", () => remoteData.upsert(table, changedRowsByTable.get(table)));
+      };
+
+      // 외래키의 기준이 되는 테이블을 먼저 저장해 팀 이동과 신규 기준정보 연결을 안정화합니다.
+      for (const table of ["teams", "positions", "projects", "employees"]) await saveTable(table);
+
+      // output_rules는 자기참조 FK가 있으므로 남은 행의 환산 기준을 먼저 갱신한 뒤 삭제합니다.
+      if (changedMap.has("output_rules")) {
+        await runStep("output_rules", "저장", () => remoteData.upsert("output_rules", changedRowsByTable.get("output_rules")));
+        await runStep("output_rules", "삭제", () => remoteData.removeIds("output_rules", removedIdsByTable.get("output_rules")));
+      }
+
+      const deleteOrder = ["worker_task_status", "work_resources", "output_history", "task_history", "project_members", "project_changes", "employees", "positions", "teams", "projects"];
+      for (const table of deleteOrder) {
+        const values = changedMap.get(table);
+        if (!values) continue;
+        await runStep(table, "삭제", () => remoteData.removeIds(table, removedIdsByTable.get(table)));
+      }
+      for (const table of ["project_members", "task_history", "output_history", "project_changes", "worker_task_status", "work_resources"]) await saveTable(table);
+      const latestRows = await remoteData.loadTables(savedNames);
+      updateRemoteSnapshots(latestRows, savedNames);
+    }
     changed.forEach(([table, values]) => {
       const key = remoteData.tableKeys[table];
       dbTableSignatures[table] = JSON.stringify(values);

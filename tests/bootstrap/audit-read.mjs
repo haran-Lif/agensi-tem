@@ -10,6 +10,7 @@ try {
  await db.exec(await read('../../supabase/migrations/028_change_audit.sql'));
  await db.exec(await read('../../supabase/migrations/028_change_audit.sql'));
  await db.exec(await read('../../supabase/migrations/029_task_read_page.sql'));
+ await db.exec(await read('../../supabase/migrations/030_atomic_task_save.sql'));
  const n=async()=>Number((await db.query('select count(*) n from agency_audit.row_changes')).rows[0].n);
  await db.exec("insert into projects(project_id,client_name,project_name,direction,status,start_date) values('p','c','P','운영','진행','2026-01-01');");
  await db.exec("insert into teams(team_id,team_name) values('t','T');insert into positions(position_id,position_name) values('pos','P');insert into employees(employee_id,employee_name,team_id,position_id,grade,employment_status) values('e','E','t','pos','초급','재직');");
@@ -32,5 +33,27 @@ try {
  assert.equal((await db.query("select * from app_task_read_page('p','2026-08-01','2026-09-01')")).rows.length,2);
  await db.exec("update task_history set task_title='admin change' where task_id='a';reset role;");
  const actor=(await db.query("select actor_user_id from agency_audit.row_changes where table_name='task_history' order by event_id desc limit 1")).rows[0];assert.equal(actor.actor_user_id,'10000000-0000-0000-0000-000000000001');
- console.log('PASS: audit migration repeat, before/after, no-op skip, delete evidence, transaction rollback, append-only, anon/auth denial, read pagination and RLS');
+ const baseline=(await db.query("select to_jsonb(t) row from task_history t where task_id='a'")).rows[0].row;
+ const change={table:'task_history',id:'a',expected:baseline,row:{task_id:'a',task_title:'atomic'}};
+ const invalid={table:'output_history',id:'bad',expected:null,row:{output_id:'bad',task_id:'missing',project_id:'p',deliverable_name:'banner',quantity:1,standard_hours_per_unit:1}};
+ const events=await n();
+ await db.exec("set role authenticated");
+ await assert.rejects(db.query('select app_save_task_changes($1::jsonb)',[JSON.stringify([change,invalid])]));
+ await db.exec('reset role');assert.equal(await n(),events);
+ assert.equal((await db.query("select task_title from task_history where task_id='a'")).rows[0].task_title,'admin change');
+ await db.exec('set role authenticated');
+ const result=(await db.query('select app_save_task_changes($1::jsonb)',[JSON.stringify([change])])).rows[0].app_save_task_changes;
+ assert.equal(result[0].row.task_title,'atomic');
+ await assert.rejects(db.query('select app_save_task_changes($1::jsonb)',[JSON.stringify([change])]),/REMOTE_DATA_CHANGED/);
+ await assert.rejects(db.query('select app_save_task_changes($1::jsonb)',[JSON.stringify([{...change,table:'app_profiles'}])]),/Invalid change/);
+ await db.exec("select set_config('request.jwt.claim.sub','10000000-0000-0000-0000-000000000099',false)");
+ await assert.rejects(db.query('select app_save_task_changes($1::jsonb)',[JSON.stringify([{...change,expected:result[0].row}])]),/REMOTE_DATA_CHANGED/);
+ await db.exec("select set_config('request.jwt.claim.sub','10000000-0000-0000-0000-000000000001',false)");
+ const taskInsert={table:'task_history',id:'newtask',expected:null,row:{task_id:'newtask',project_id:'p',request_date:'2026-08-01',due_date:'2026-08-02',owner_employee_id:'e',task_title:'new',task_type:'x',request_channel:'x',difficulty:'x',status:'요청'}};
+ const outputInsert={table:'output_history',id:'newout',expected:null,row:{output_id:'newout',task_id:'newtask',project_id:'p',deliverable_name:'banner',quantity:1,standard_hours_per_unit:1}};
+ const added=(await db.query('select app_save_task_changes($1::jsonb)',[JSON.stringify([outputInsert,taskInsert])])).rows[0].app_save_task_changes;assert.equal(added.length,2);
+ await db.query('select app_save_task_changes($1::jsonb)',[JSON.stringify(added.map(x=>({table:x.table,id:x.id,expected:x.row,row:null}))) ]);
+ assert.equal((await db.query("select * from task_history where task_id='newtask'")).rows.length,0);
+ await db.exec('reset role;set role anon');await assert.rejects(db.query("select app_save_task_changes('[]')"),/permission denied/);
+ console.log('PASS: audit migration repeat, before/after, no-op skip, delete evidence, transaction rollback, append-only, anon/auth denial, read pagination and RLS, atomic rollback, stale row conflicts and restricted write scope');
 } catch(error) { console.error(error.message); process.exitCode=1; } finally {await db.close();}

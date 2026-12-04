@@ -127,6 +127,24 @@
     return results.filter(Boolean);
   }
 
+  let atomicTaskSaveUnavailable = false;
+  async function saveTaskChanges(changes) {
+    if (atomicTaskSaveUnavailable) return null;
+    try {
+      return await auth.authenticatedRequest("/rest/v1/rpc/app_save_task_changes", {
+        method: "POST", body: JSON.stringify({ p_changes: changes }),
+      });
+    } catch (error) {
+      // Only a missing RPC may fall back. Never retry a potentially committed write.
+      if (error?.data?.code === "PGRST202") { atomicTaskSaveUnavailable = true; return null; }
+      if (error?.data?.code === "40001") {
+        error.code = "REMOTE_DATA_CHANGED";
+        error.conflicts = changes.map((item) => ({ table: item.table, id: item.id }));
+      }
+      throw error;
+    }
+  }
+
   async function upsert(table, rows) {
     if (!rows?.length) return;
     const key = tableKeys[table];
@@ -283,5 +301,5 @@
     });
   }
 
-  root.SupabaseData = { loadAll, loadTables, loadUploadBatchItems, checkUploadHistorySchema, validateSchema, upsert, removeIds, updateProfile, createProfile, upsertAuthAccount, deleteProfile, saveSetting, uploadWorkResourceImages, signedWorkResourceImageUrl, removeWorkResourceImages, tableKeys, requiredColumns };
+  root.SupabaseData = { saveTaskChanges, loadAll, loadTables, loadUploadBatchItems, checkUploadHistorySchema, validateSchema, upsert, removeIds, updateProfile, createProfile, upsertAuthAccount, deleteProfile, saveSetting, uploadWorkResourceImages, signedWorkResourceImageUrl, removeWorkResourceImages, tableKeys, requiredColumns };
 })(globalThis);
